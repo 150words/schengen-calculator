@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Schengen 90/180 Calculator (Past + Planned Trips)</title>
+<style>
+  body { font-family: -apple-system, system-ui, Segoe UI, Roboto, Helvetica, Arial, sans-serif; margin: 16px; }
+  h1 { font-size: 18px; margin: 0 0 12px; }
+  .card { border: 1px solid #ddd; border-radius: 10px; padding: 12px; margin: 12px 0; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { border-bottom: 1px solid #eee; padding: 8px; text-align: left; }
+  th { font-size: 12px; color: #555; }
+  input[type="date"] { font-size: 14px; padding: 6px; width: 100%; box-sizing: border-box; }
+  input[type="number"] { font-size: 14px; padding: 6px; width: 120px; }
+  button { font-size: 14px; padding: 8px 10px; margin: 6px 6px 0 0; border-radius: 8px; border: 1px solid #ccc; background: #fafafa; }
+  button.primary { background: #1f4e79; color: white; border-color: #1f4e79; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; }
+  .row > div { flex: 1; min-width: 160px; }
+  .ok { color: #0a7a0a; font-weight: 600; }
+  .bad { color: #b00020; font-weight: 700; }
+  .muted { color: #666; font-size: 12px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+  textarea { width: 100%; height: 110px; font-size: 13px; padding: 8px; box-sizing: border-box; }
+  .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; border: 1px solid #ddd; margin-left: 6px; }
+</style>
+</head>
+<body>
+<h1>Schengen 90/180 Calculator (Past + Planned Trips)</h1>
+<div class="muted">
+Counts days as <b>inclusive</b> (entry + exit count). Rule: in any rolling 180-day window, Schengen days ≤ 90.
+</div>
+
+<div class="card">
+  <table>
+    <thead><tr><th>Entry</th><th>Exit</th><th></th></tr></thead>
+    <tbody id="tripRows"></tbody>
+  </table>
+  <button id="addRowBtn">+ Add row</button>
+  <button id="clearBtn">Clear all</button>
+</div>
+
+<div class="card">
+  <div class="row">
+    <div>
+      <label class="muted">Optional: Check a NEW proposed trip (without adding it)</label>
+      <div class="row">
+        <div><input id="propStart" type="date"></div>
+        <div><input id="propEnd" type="date"></div>
+      </div>
+      <button class="primary" id="validateBtn">Validate Trips</button>
+      <button id="checkPropBtn">Check Proposed Trip</button>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="row">
+    <div>
+      <label class="muted">Days left “today” (based on your trips)</label>
+      <div class="row">
+        <div><input id="asOfDate" type="date"></div>
+        <div style="flex:0;min-width:160px;">
+          <button id="daysLeftBtn">Compute days left</button>
+        </div>
+      </div>
+      <div id="daysLeftOut" class="mono" style="margin-top:8px;"></div>
+      <div class="muted">“Days left” = 90 − (Schengen days in the previous 180 days including the as-of date).</div>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="row">
+    <div>
+      <label class="muted">Earliest legal entry for an N-day stay</label>
+      <div class="row">
+        <div>
+          <div class="muted">Earliest entry date</div>
+          <input id="earliestFrom" type="date">
+        </div>
+        <div>
+          <div class="muted">Stay length (days)</div>
+          <input id="stayLen" type="number" min="1" max="180" value="10">
+        </div>
+        <div style="flex:0;min-width:160px;">
+          <button class="primary" id="findEarliestBtn">Find earliest legal entry</button>
+        </div>
+      </div>
+      <div id="earliestOut" class="mono" style="margin-top:8px;"></div>
+      <div class="muted">This treats your Trips list as “committed” (past + planned) and finds the earliest NEW trip start that stays compliant and does not overlap existing trips.</div>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <div id="result"></div>
+  <div id="details"></div>
+</div>
+
+<div class="card">
+  <div class="muted">Paste trips (optional). One per line: <span class="mono">YYYY-MM-DD,YYYY-MM-DD</span></div>
+  <textarea id="pasteBox" placeholder="Example:
+2025-12-03,2025-12-15
+2026-06-15,2026-09-12"></textarea>
+  <button id="importBtn">Import / Replace</button>
+  <button id="exportBtn">Export merged trips</button>
+  <div class="muted" id="exportOut"></div>
+</div>
+
+<script>
+/** Date utilities (UTC) **/
+function toDate(s) { // yyyy-mm-dd
+  if (!s) return null;
+  const [y,m,d] = s.split('-').map(Number);
+  return new Date(Date.UTC(y, m-1, d));
+}
+function fmt(d) {
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth()+1).padStart(2,'0');
+  const da = String(d.getUTCDate()).padStart(2,'0');
+  return `${y}-${m}-${da}`;
+}
+function addDays(d, n) {
+  const x = new Date(d.getTime());
+  x.setUTCDate(x.getUTCDate() + n);
+  return x;
+}
+function clampTrip(t) {
+  if (!t.start || !t.end) return null;
+  if (t.end < t.start) return { start: t.end, end: t.start };
+  return t;
+}
+function daysBetweenInclusive(a, b) {
+  const ms = (b.getTime() - a.getTime());
+  return Math.floor(ms / 86400000) + 1;
+}
+
+/** Merge overlapping/adjacent trips **/
+function mergeTrips(trips) {
+  const clean = trips.map(clampTrip).filter(Boolean).sort((a,b)=>a.start-b.start);
+  const merged = [];
+  for (const t of clean) {
+    if (!merged.length) { merged.push({start:t.start, end:t.end}); continue; }
+    const last = merged[merged.length-1];
+    if (t.start <= addDays(last.end, 1)) {
+      if (t.end > last.end) last.end = t.end;
+    } else {
+      merged.push({start:t.start, end:t.end});
+    }
+  }
+  return merged;
+}
+
+/** Build a set of all Schengen days from merged trips **/
+function buildDaySet(merged) {
+  const set = new Set();
+  for (const t of merged) {
+    for (let d=t.start; d<=t.end; d=addDays(d,1)) set.add(fmt(d));
+  }
+  return set;
+}
+
+/** Prefix sums for fast rolling-window counts **/
+function buildPresencePrefix(daySet, fromDate, toDateIncl) {
+  const dates = [];
+  const presence = [];
+  for (let d=fromDate; d<=toDateIncl; d=addDays(d,1)) {
+    dates.push(new Date(d.getTime()));
+    presence.push(daySet.has(fmt(d)) ? 1 : 0);
+  }
+  const prefix = new Array(presence.length+1).fill(0);
+  for (let i=0;i<presence.length;i++) prefix[i+1] = prefix[i] + presence[i];
+  return { dates, prefix };
+}
+function sumRange(prefix, i0, i1incl) { // indices into dates array
+  if (i1incl < i0) return 0;
+  return prefix[i1incl+1] - prefix[i0];
+}
+
+/** Rolling 180 count of EXISTING trips on a given date index i */
+function existingRolling180(prefixObj, i) {
+  const i0 = Math.max(0, i - 179);
+  return sumRange(prefixObj.prefix, i0, i);
+}
+
+/** Check overlap of NEW trip with existing trips in [startIdx, endIdx] */
+function overlapExisting(prefixObj, startIdx, endIdx) {
+  return sumRange(prefixObj.prefix, startIdx, endIdx) > 0;
+}
+
+/**
+ * Can start a NEW trip of length L on date index sIdx?
+ * For each day i in [sIdx, sIdx+L-1], enforce:
+ * existingRolling180(i) + newTripDaysInWindow(i) <= 90
+ * where newTripDaysInWindow(i) = count of days in intersection of:
+ *   [sIdx, i] and [i-179, i]
+ */
+function canStartNew(prefixObj, sIdx, L, limit=90) {
+  const endIdx = sIdx + L - 1;
+  if (endIdx >= prefixObj.dates.length) return { ok:false, reason:"Date range too short" };
+  if (overlapExisting(prefixObj, sIdx, endIdx)) return { ok:false, reason:"Overlaps an existing trip" };
+
+  for (let i=sIdx; i<=endIdx; i++) {
+    const exist = existingRolling180(prefixObj, i);
+    const winStart = Math.max(0, i - 179);
+    const newInWindow = (i - Math.max(sIdx, winStart)) + 1; // always >=1 inside trip
+    const total = exist + newInWindow;
+    if (total > limit) {
+      return { ok:false, reason:`Violates on ${fmt(prefixObj.dates[i])} (rolling total ${total})` };
+    }
+  }
+  return { ok:true };
+}
+
+/** Validate 90/180 for the trips themselves */
+function validateTrips(trips) {
+  const merged = mergeTrips(trips);
+  const daySet = buildDaySet(merged);
+
+  if (merged.length === 0) {
+    return { ok:true, merged, maxCount:0, maxDate:null, violations:[] };
+  }
+
+  const scanStart = addDays(merged[0].start, -179);
+  const scanEnd = merged[merged.length-1].end;
+
+  // sliding window over scan range
+  let maxCount = 0, maxDate = null;
+  const violations = [];
+  const windowQueue = [];
+  let windowCount = 0;
+
+  for (let d=scanStart; d<=scanEnd; d=addDays(d,1)) {
+    const key = fmt(d);
+    windowQueue.push(key);
+    if (daySet.has(key)) windowCount++;
+
+    if (windowQueue.length > 180) {
+      const old = windowQueue.shift();
+      if (daySet.has(old)) windowCount--;
+    }
+
+    if (windowCount > maxCount) { maxCount = windowCount; maxDate = key; }
+    if (daySet.has(key) && windowCount > 90) violations.push({ date:key, count:windowCount });
+  }
+
+  return { ok: violations.length === 0, merged, maxCount, maxDate, violations };
+}
+
+/** UI **/
+const tripRows = document.getElementById('tripRows');
+
+function addRow(start='', end='') {
+  const tr = document.createElement('tr');
+  tr.innerHTML = `
+    <td><input type="date" class="start" value="${start}"></td>
+    <td><input type="date" class="end" value="${end}"></td>
+    <td><button class="del">✕</button></td>
+  `;
+  tr.querySelector('.del').onclick = () => tr.remove();
+  tripRows.appendChild(tr);
+}
+function getTripsFromUI() {
+  const rows = [...tripRows.querySelectorAll('tr')];
+  const trips = [];
+  for (const r of rows) {
+    const s = r.querySelector('.start').value;
+    const e = r.querySelector('.end').value;
+    if (!s && !e) continue;
+    trips.push({ start: toDate(s), end: toDate(e) });
+  }
+  return trips;
+}
+function setResult(html) { document.getElementById('result').innerHTML = html; }
+function setDetails(html) { document.getElementById('details').innerHTML = html; }
+
+function renderValidation(v) {
+  const status = v.ok
+    ? `<span class="ok">COMPLIANT</span>`
+    : `<span class="bad">NOT COMPLIANT</span> <span class="pill">violations: ${v.violations.length}</span>`;
+
+  const mergedList = v.merged.map(t => `${fmt(t.start)} → ${fmt(t.end)} (${daysBetweenInclusive(t.start,t.end)} days)`).join('<br>') || '—';
+
+  setResult(`
+    <div><b>Status:</b> ${status}</div>
+    <div class="muted" style="margin-top:6px;"><b>Merged trips used for calculation:</b><br>${mergedList}</div>
+    <div style="margin-top:8px;"><b>Worst rolling-180 total:</b> ${v.maxCount} day(s) ${v.maxDate ? `on ${v.maxDate}` : ''}</div>
+  `);
+
+  if (!v.ok) {
+    const first = v.violations[0];
+    const last = v.violations[v.violations.length-1];
+    const sample = v.violations.slice(0, 12).map(x => `${x.date}: ${x.count}`).join('<br>');
+    setDetails(`
+      <div class="bad" style="margin-top:10px;">First violation: ${first.date} (rolling-180 total = ${first.count})</div>
+      <div class="bad">Last violation: ${last.date} (rolling-180 total = ${last.count})</div>
+      <div class="muted" style="margin-top:8px;">Sample violations (date: rolling total):<br><span class="mono">${sample}</span>${v.violations.length>12 ? '<br>…' : ''}</div>
+    `);
+  } else {
+    setDetails(`<div class="ok" style="margin-top:10px;">No 90/180 violations found.</div>`);
+  }
+}
+
+function buildPlannerStructures() {
+  const merged = mergeTrips(getTripsFromUI());
+  const daySet = buildDaySet(merged);
+
+  // Build a wide enough range: from (earliest trip start - 179) or (today - 179)
+  // to (latest trip end + 5 years)
+  const today = new Date(Date.UTC(new Date().getFullYear(), new Date().getMonth(), new Date().getDate()));
+  const minTrip = merged.length ? merged[0].start : today;
+  const maxTrip = merged.length ? merged[merged.length-1].end : today;
+  const from = addDays((minTrip < today ? minTrip : today), -179);
+  const to = addDays(maxTrip, 365*5);
+
+  const prefixObj = buildPresencePrefix(daySet, from, to);
+  return { merged, daySet, prefixObj, from, to };
+}
+
+document.getElementById('addRowBtn').onclick = () => addRow();
+document.getElementById('clearBtn').onclick = () => { tripRows.innerHTML=''; addRow(); };
+document.getElementById('validateBtn').onclick = () => {
+  const v = validateTrips(getTripsFromUI());
+  renderValidation(v);
+};
+
+document.getElementById('checkPropBtn').onclick = () => {
+  const baseTrips = getTripsFromUI();
+  const ps = toDate(document.getElementById('propStart').value);
+  const pe = toDate(document.getElementById('propEnd').value);
+  if (!ps || !pe) { alert('Enter proposed start and end dates.'); return; }
+  const v = validateTrips([...baseTrips, {start: ps, end: pe}]);
+  renderValidation(v);
+};
+
+document.getElementById('daysLeftBtn').onclick = () => {
+  const { prefixObj, from } = buildPlannerStructures();
+  const asOf = toDate(document.getElementById('asOfDate').value);
+  if (!asOf) { alert('Pick an as-of date.'); return; }
+  const idx = Math.floor((asOf.getTime() - from.getTime()) / 86400000);
+  if (idx < 0 || idx >= prefixObj.dates.length) { alert('As-of date outside calculated range.'); return; }
+
+  const used = existingRolling180(prefixObj, idx);
+  const left = Math.max(0, 90 - used);
+  document.getElementById('daysLeftOut').innerHTML =
+    `As of ${fmt(asOf)}: rolling-180 used = ${used}, days left = ${left}`;
+};
+
+document.getElementById('findEarliestBtn').onclick = () => {
+  const { prefixObj, from } = buildPlannerStructures();
+  const earliest = toDate(document.getElementById('earliestFrom').value);
+  const L = Number(document.getElementById('stayLen').value);
+  if (!earliest || !Number.isFinite(L) || L < 1) { alert('Enter earliest date + stay length.'); return; }
+
+  let sIdx = Math.floor((earliest.getTime() - from.getTime()) / 86400000);
+  if (sIdx < 0) sIdx = 0;
+
+  const maxScan = 365*5; // scan up to 5 years forward
+  let found = null, why = null;
+
+  for (let step=0; step<=maxScan && (sIdx+step) < prefixObj.dates.length; step++) {
+    const candIdx = sIdx + step;
+    const res = canStartNew(prefixObj, candIdx, L, 90);
+    if (res.ok) { found = prefixObj.dates[candIdx]; break; }
+    // keep last reason in case we never find within scan
+    why = res.reason || why;
+  }
+
+  const out = document.getElementById('earliestOut');
+  if (!found) {
+    out.innerHTML = `No legal entry found in scan window. Last check: ${why || 'unknown reason'}`;
+    return;
+  }
+
+  const exit = addDays(found, L-1);
+  out.innerHTML = `Earliest legal entry for ${L} days: ${fmt(found)} → ${fmt(exit)}`;
+};
+
+document.getElementById('importBtn').onclick = () => {
+  const lines = document.getElementById('pasteBox').value.split('\n').map(x=>x.trim()).filter(Boolean);
+  tripRows.innerHTML='';
+  for (const line of lines) {
+    const m = line.split(/[,\s]+/).filter(Boolean);
+    if (m.length >= 2) addRow(m[0], m[1]);
+  }
+  if (!tripRows.querySelector('tr')) addRow();
+};
+
+document.getElementById('exportBtn').onclick = () => {
+  const trips = mergeTrips(getTripsFromUI());
+  const out = trips.map(t => `${fmt(t.start)},${fmt(t.end)}`).join(' | ');
+  document.getElementById('exportOut').innerHTML = `<span class="mono">${out || '—'}</span>`;
+};
+
+// Defaults
+addRow('2025-12-03','2025-12-15');
+
+// Set “today” defaults in date inputs
+(function initToday(){
+  const now = new Date();
+  const today = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+  const t = fmt(today);
+  document.getElementById('asOfDate').value = t;
+  document.getElementById('earliestFrom').value = t;
+})();
+</script>
+</body>
+</html>
